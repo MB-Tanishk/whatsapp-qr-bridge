@@ -2,6 +2,7 @@ import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
+import { fileURLToPath } from "node:url";
 import makeWASocket, {
   DisconnectReason,
   fetchLatestBaileysVersion,
@@ -9,6 +10,26 @@ import makeWASocket, {
 } from "@whiskeysockets/baileys";
 import pino from "pino";
 import QRCode from "qrcode";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+// Load .env from bridge directory even when launched via `node server.mjs` or `pm2`
+try {
+  const envPath = path.join(__dirname, ".env");
+  if (fs.existsSync(envPath)) {
+    for (const line of fs.readFileSync(envPath, "utf8").split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith("#")) continue;
+      const eq = trimmed.indexOf("=");
+      if (eq <= 0) continue;
+      const key = trimmed.slice(0, eq).trim();
+      const val = trimmed.slice(eq + 1).trim().replace(/^(['"])(.*)\1$/, "$2");
+      if (!(key in process.env)) process.env[key] = val;
+    }
+  }
+} catch {
+  // ignore missing/unreadable .env
+}
 
 const PORT = Number(process.env.PORT || 4020);
 const BRIDGE_SECRET = (process.env.WHATSAPP_QR_BRIDGE_SECRET || "").trim();

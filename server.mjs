@@ -123,7 +123,7 @@ function extractMessageText(message) {
 async function notifyWebhook(instanceKey, payload) {
   const meta = readMeta(instanceKey);
   const webhookUrl = meta.webhook_url || DEFAULT_WEBHOOK_URL;
-  if (!webhookUrl) return;
+  if (!webhookUrl) return false;
 
   try {
     const res = await fetch(webhookUrl, {
@@ -133,15 +133,56 @@ async function notifyWebhook(instanceKey, payload) {
         "x-whatsapp-bridge-secret": BRIDGE_SECRET,
       },
       body: JSON.stringify({ instance_key: instanceKey, ...payload }),
+      signal: AbortSignal.timeout(15000),
     });
     if (!res.ok) {
-      const text = await res.text().catch(() => "");
-      console.warn(`[Bridge:${instanceKey}] Webhook ${payload.event} -> ${res.status}: ${text}`);
+      console.warn(`[Bridge:${instanceKey}] Webhook ${payload.event} -> ${res.status}`);
+      return false;
     }
+    return true;
   } catch (err) {
     console.warn(`[Bridge:${instanceKey}] Webhook error:`, err?.message || err);
+    return false;
   }
 }
+
+// Keep messages on disk until Supabase acknowledges them so a restart or webhook
+// outage cannot discard messages already received by the bridge.
+const drainingOutboxes = new Set();
+
+function queueMessage(instanceKey, messageId, payload) {
+  const dir = path.join(sessionFolder(instanceKey), "outbox");
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const name = crypto.createHash("sha256").update(messageId).digest("hex");
+  const file = path.join(dir, `${name}.json`);
+  fs.writeFileSync(`${file}.tmp`, JSON.stringify(payload), { mode: 0o600 });
+  fs.renameSync(`${file}.tmp`, file);
+}
+
+async function drainOutbox(instanceKey) {
+  if (drainingOutboxes.has(instanceKey)) return;
+  drainingOutboxes.add(instanceKey);
+  const dir = path.join(sessionFolder(instanceKey), "outbox");
+
+  try {
+    if (!fs.existsSync(dir)) return;
+    for (const name of fs.readdirSync(dir)) {
+      if (!name.endsWith(".json")) continue;
+      const file = path.join(dir, name);
+      const payload = JSON.parse(fs.readFileSync(file, "utf8"));
+      if (!(await notifyWebhook(instanceKey, payload))) break;
+      fs.rmSync(file, { force: true });
+    }
+  } catch (error) {
+    console.warn(`[Bridge:${instanceKey}] Could not drain lead outbox:`, error.code || error.name);
+  } finally {
+    drainingOutboxes.delete(instanceKey);
+  }
+}
+
+setInterval(() => {
+  for (const instanceKey of instances.keys()) void drainOutbox(instanceKey);
+}, 30000).unref();
 
 async function startSession(instanceKey, { webhookUrl, label } = {}) {
   const existing = instances.get(instanceKey);
@@ -219,6 +260,7 @@ async function startSession(instanceKey, { webhookUrl, label } = {}) {
         stateObj.starting = false;
         writeMeta(instanceKey, { phone_number: stateObj.phone_number });
         console.log(`[Bridge:${instanceKey}] Connected as ${stateObj.phone_number || "WhatsApp"}`);
+        void drainOutbox(instanceKey);
         await notifyWebhook(instanceKey, {
           event: "session.connected",
           phone_number: stateObj.phone_number,
@@ -265,8 +307,16 @@ async function startSession(instanceKey, { webhookUrl, label } = {}) {
           continue;
         }
 
-        const senderPhone = extractSenderPhone(msg);
-        if (!senderPhone) continue;
+        let senderPhone = extractSenderPhone(msg);
+        if (!senderPhone && remoteJid.endsWith("@lid")) {
+          try {
+            const phoneJid = await sock.signalRepository.lidMapping.getPNForLID(remoteJid);
+            senderPhone = extractSenderPhone({ key: { remoteJid: phoneJid } });
+          } catch (error) {
+            console.warn(`[Bridge:${instanceKey}] WhatsApp sender lookup failed:`, error.name);
+          }
+        }
+        if (!senderPhone || !msg.message) continue;
 
         const messageText = extractMessageText(msg.message);
         const adReply = msg.message?.extendedTextMessage?.contextInfo?.externalAdReply;
@@ -275,15 +325,20 @@ async function startSession(instanceKey, { webhookUrl, label } = {}) {
           ? `[WhatsApp Ad Referral] ${adReply?.title || adReply?.sourceId || "Meta Ad"}`
           : null;
 
-        await notifyWebhook(instanceKey, {
-          event: "message.received",
-          sender_phone: senderPhone,
-          sender_name: msg.pushName || null,
-          message_text: messageText,
-          is_ad_referral: isAdReferral,
-          notes,
-        });
+        try {
+          queueMessage(instanceKey, `${remoteJid}:${msg.key.id || crypto.randomUUID()}`, {
+            event: "message.received",
+            sender_phone: senderPhone,
+            sender_name: msg.pushName || null,
+            message_text: messageText,
+            is_ad_referral: isAdReferral,
+            notes,
+          });
+        } catch (error) {
+          console.error(`[Bridge:${instanceKey}] Could not queue WhatsApp lead:`, error.code || error.name);
+        }
       }
+      void drainOutbox(instanceKey);
     });
   } catch (err) {
     stateObj.starting = false;
@@ -342,6 +397,13 @@ function sendJson(res, status, data) {
 }
 
 const server = http.createServer(async (req, res) => {
+  if (req.url === "/" && req.method === "GET") {
+    return sendJson(res, 200, {
+      service: "WhatsApp QR Bridge",
+      message: "Manage WhatsApp connections in CRM → Sales → Leads → Connect WhatsApp.",
+    });
+  }
+
   if (req.url === "/health" && req.method === "GET") {
     return sendJson(res, 200, { ok: true, active_sessions: instances.size });
   }
@@ -385,6 +447,10 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (action === "status" && req.method === "GET") {
+      const outbox = path.join(sessionFolder(instanceKey), "outbox");
+      const pendingLeads = fs.existsSync(outbox)
+        ? fs.readdirSync(outbox).filter((name) => name.endsWith(".json")).length
+        : 0;
       const session = instances.get(instanceKey);
       const meta = readMeta(instanceKey);
       return sendJson(res, 200, {
@@ -392,6 +458,7 @@ const server = http.createServer(async (req, res) => {
         status: session?.status || "disconnected",
         qr_code: session?.qr_code || null,
         phone_number: session?.phone_number || meta.phone_number || null,
+        pending_leads: pendingLeads,
       });
     }
 

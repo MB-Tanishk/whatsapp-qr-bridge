@@ -6,6 +6,8 @@ import { fileURLToPath } from "node:url";
 import makeWASocket, {
   DisconnectReason,
   fetchLatestBaileysVersion,
+  isRealMessage,
+  normalizeMessageContent,
   useMultiFileAuthState,
 } from "@whiskeysockets/baileys";
 import pino from "pino";
@@ -284,28 +286,26 @@ async function startSession(instanceKey, { webhookUrl, label } = {}) {
           });
         } else {
           stateObj.status = "disconnected";
-          stateObj.reconnectTimer = setTimeout(() => {
-            void startSession(instanceKey);
-          }, 4000);
+          stateObj.qr_code = null;
+          await notifyWebhook(instanceKey, { event: "session.disconnected" });
+          if (instances.get(instanceKey) === stateObj && !stateObj.sock && !stateObj.starting) {
+            stateObj.reconnectTimer = setTimeout(() => {
+              void startSession(instanceKey);
+            }, 4000);
+          }
         }
       }
     });
 
     // Strict read-only incoming lead listener (never sends replies or broadcasts)
     sock.ev.on("messages.upsert", async ({ messages, type }) => {
-      if (type !== "notify" || !Array.isArray(messages)) return;
+      // Baileys emits messages delivered after a reconnect as append.
+      if (!["notify", "append"].includes(type) || !Array.isArray(messages)) return;
 
       for (const msg of messages) {
-        if (!msg?.key || msg.key.fromMe) continue;
+        if (!msg?.key || msg.key.fromMe || !isRealMessage(msg)) continue;
         const remoteJid = String(msg.key.remoteJid || "");
-        if (
-          !remoteJid ||
-          remoteJid.endsWith("@g.us") ||
-          remoteJid.endsWith("@newsletter") ||
-          remoteJid === "status@broadcast"
-        ) {
-          continue;
-        }
+        if (!/@(?:s\.whatsapp\.net|lid|c\.us)$/.test(remoteJid)) continue;
 
         let senderPhone = extractSenderPhone(msg);
         if (!senderPhone && remoteJid.endsWith("@lid")) {
@@ -316,20 +316,25 @@ async function startSession(instanceKey, { webhookUrl, label } = {}) {
             console.warn(`[Bridge:${instanceKey}] WhatsApp sender lookup failed:`, error.name);
           }
         }
-        if (!senderPhone || !msg.message) continue;
+        if (!senderPhone) continue;
 
-        const messageText = extractMessageText(msg.message);
-        const adReply = msg.message?.extendedTextMessage?.contextInfo?.externalAdReply;
+        const content = normalizeMessageContent(msg.message);
+        const messageText = extractMessageText(content);
+        const adReply = content?.extendedTextMessage?.contextInfo?.externalAdReply;
         const isAdReferral = Boolean(adReply?.sourceUrl || adReply?.sourceId || adReply?.title);
         const notes = isAdReferral
           ? `[WhatsApp Ad Referral] ${adReply?.title || adReply?.sourceId || "Meta Ad"}`
           : null;
 
+        const sentAt = Number(msg.messageTimestamp);
         try {
           queueMessage(instanceKey, `${remoteJid}:${msg.key.id || crypto.randomUUID()}`, {
             event: "message.received",
             sender_phone: senderPhone,
             sender_name: msg.pushName || null,
+            ...(Number.isSafeInteger(sentAt) && sentAt > 0 && sentAt <= 253402300799
+              ? { message_sent_at: new Date(sentAt * 1000).toISOString() }
+              : {}),
             message_text: messageText,
             is_ad_referral: isAdReferral,
             notes,

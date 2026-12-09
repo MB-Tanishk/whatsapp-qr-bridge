@@ -47,6 +47,9 @@ fs.mkdirSync(SESSIONS_DIR, { recursive: true });
 
 const logger = pino({ level: process.env.LOG_LEVEL || "warn" });
 const instances = new Map();
+const adminViews = new Map();
+const ADMIN_VIEW_LIFETIME_MS = 10 * 60 * 1000;
+const DASHBOARD_COOKIE = "wa_bridge_admin";
 
 function constantTimeEqual(left, right) {
   const a = Buffer.from(left);
@@ -81,6 +84,33 @@ function writeMeta(key, patch) {
   return next;
 }
 
+const issuesFile = path.join(SESSIONS_DIR, "issues.json");
+
+function readIssues() {
+  try {
+    const entries = JSON.parse(fs.readFileSync(issuesFile, "utf8"));
+    return Array.isArray(entries) ? entries : [];
+  } catch (error) {
+    if (error.code !== "ENOENT") logger.warn("Could not read bridge issue history");
+    return [];
+  }
+}
+
+function recordIssue(instanceKey, message) {
+  try {
+    const entries = readIssues();
+    const recent = entries.find((entry) => entry.instanceKey === instanceKey && entry.message === message);
+    const at = new Date().toISOString();
+    const repeated = recent && Date.parse(at) - Date.parse(recent.at) < 5 * 60 * 1000;
+    const next = [{ instanceKey, message, at, count: repeated ? recent.count + 1 : 1 },
+      ...entries.filter((entry) => !repeated || entry !== recent)].slice(0, 200);
+    fs.writeFileSync(`${issuesFile}.tmp`, JSON.stringify(next), { mode: 0o600 });
+    fs.renameSync(`${issuesFile}.tmp`, issuesFile);
+  } catch {
+    logger.warn("Could not save bridge issue history");
+  }
+}
+
 function extractPhoneFromJid(jid) {
   if (!jid || typeof jid !== "string") return "";
   if (jid.endsWith("@g.us") || jid.endsWith("@newsletter") || jid === "status@broadcast") {
@@ -90,6 +120,54 @@ function extractPhoneFromJid(jid) {
   const digits = userPart.replace(/\D/g, "");
   if (digits.length < 8 || digits.length > 15) return "";
   return `+${digits}`;
+}
+
+const recentCallPhones = new Map();
+
+function rememberCallPhone(instanceKey, callId, phone) {
+  if (!callId || !phone) return;
+  const cacheKey = `${instanceKey}:${callId}`;
+  recentCallPhones.set(cacheKey, phone);
+  if (recentCallPhones.size > 500) {
+    const oldest = recentCallPhones.keys().next().value;
+    if (oldest) recentCallPhones.delete(oldest);
+  }
+}
+
+async function resolveCallPhone(sock, call, instanceKey) {
+  const ownPhone = extractPhoneFromJid(sock?.user?.id || "");
+  const candidates = [call?.callerPn, call?.chatId, call?.from].filter(Boolean).map(String);
+
+  for (const raw of candidates) {
+    if (raw.endsWith("@lid")) continue;
+    const jid = raw.includes("@") ? raw : `${raw.replace(/\D/g, "")}@s.whatsapp.net`;
+    const phone = extractPhoneFromJid(jid);
+    if (phone && phone !== ownPhone) {
+      rememberCallPhone(instanceKey, call?.id, phone);
+      return phone;
+    }
+  }
+
+  if (call?.id) {
+    const cached = recentCallPhones.get(`${instanceKey}:${call.id}`);
+    if (cached && cached !== ownPhone) return cached;
+  }
+
+  const lidCandidate = candidates.find((c) => c.endsWith("@lid"));
+  if (lidCandidate && sock?.signalRepository?.lidMapping?.getPNForLID) {
+    try {
+      const phoneJid = await sock.signalRepository.lidMapping.getPNForLID(lidCandidate);
+      const phone = extractPhoneFromJid(String(phoneJid || ""));
+      if (phone && phone !== ownPhone) {
+        rememberCallPhone(instanceKey, call?.id, phone);
+        return phone;
+      }
+    } catch (error) {
+      console.warn(`[Bridge:${instanceKey}] WhatsApp call PN lookup failed:`, error?.name || error);
+    }
+  }
+
+  return "";
 }
 
 function extractSenderPhone(msg) {
@@ -125,7 +203,10 @@ function extractMessageText(message) {
 async function notifyWebhook(instanceKey, payload) {
   const meta = readMeta(instanceKey);
   const webhookUrl = meta.webhook_url || DEFAULT_WEBHOOK_URL;
-  if (!webhookUrl) return false;
+  if (!webhookUrl) {
+    recordIssue(instanceKey, "CRM webhook is missing");
+    return false;
+  }
 
   try {
     const res = await fetch(webhookUrl, {
@@ -138,11 +219,36 @@ async function notifyWebhook(instanceKey, payload) {
       signal: AbortSignal.timeout(15000),
     });
     if (!res.ok) {
+      recordIssue(instanceKey, `CRM webhook returned HTTP ${res.status} (${payload.event})`);
       console.warn(`[Bridge:${instanceKey}] Webhook ${payload.event} -> ${res.status}`);
       return false;
     }
+    if (payload.event === "message.received") {
+      const acknowledgement = await res.json().catch(() => null);
+      if (acknowledgement?.event !== "message.received" || !acknowledgement.result) {
+        recordIssue(instanceKey, "CRM returned an unexpected lead response. Delivery will be retried.");
+        return false;
+      }
+      if (acknowledgement.result.reason === "invalid_phone") {
+        recordIssue(instanceKey, "CRM skipped a message because the sender number was invalid.");
+      }
+    }
+    if (payload.event === "call.event") {
+      const acknowledgement = await res.json().catch(() => null);
+      if (
+        acknowledgement?.event !== "call.event" ||
+        (!acknowledgement.result && !acknowledgement.skipped)
+      ) {
+        recordIssue(instanceKey, "CRM returned an unexpected call log response. Delivery will be retried.");
+        return false;
+      }
+      if (acknowledgement.result?.reason === "invalid_phone") {
+        recordIssue(instanceKey, "CRM skipped a call event because the caller number was invalid.");
+      }
+    }
     return true;
   } catch (err) {
+    recordIssue(instanceKey, `CRM webhook unreachable (${payload.event})`);
     console.warn(`[Bridge:${instanceKey}] Webhook error:`, err?.message || err);
     return false;
   }
@@ -168,14 +274,22 @@ async function drainOutbox(instanceKey) {
 
   try {
     if (!fs.existsSync(dir)) return;
-    for (const name of fs.readdirSync(dir)) {
-      if (!name.endsWith(".json")) continue;
-      const file = path.join(dir, name);
+    const files = fs
+      .readdirSync(dir)
+      .filter((name) => name.endsWith(".json"))
+      .map((name) => {
+        const file = path.join(dir, name);
+        return { file, mtimeMs: fs.statSync(file).mtimeMs };
+      })
+      .sort((a, b) => a.mtimeMs - b.mtimeMs);
+
+    for (const { file } of files) {
       const payload = JSON.parse(fs.readFileSync(file, "utf8"));
       if (!(await notifyWebhook(instanceKey, payload))) break;
       fs.rmSync(file, { force: true });
     }
   } catch (error) {
+    recordIssue(instanceKey, "Could not read or clear the lead queue");
     console.warn(`[Bridge:${instanceKey}] Could not drain lead outbox:`, error.code || error.name);
   } finally {
     drainingOutboxes.delete(instanceKey);
@@ -250,6 +364,7 @@ async function startSession(instanceKey, { webhookUrl, label } = {}) {
           stateObj.qr_code = qrDataUrl;
           await notifyWebhook(instanceKey, { event: "session.qr", qr_code: qrDataUrl });
         } catch (qrErr) {
+          recordIssue(instanceKey, "Could not generate the pairing QR code");
           console.error(`[Bridge:${instanceKey}] QR render failed:`, qrErr);
         }
       }
@@ -260,7 +375,11 @@ async function startSession(instanceKey, { webhookUrl, label } = {}) {
         stateObj.qr_code = null;
         stateObj.phone_number = connectedPhone || stateObj.phone_number;
         stateObj.starting = false;
-        writeMeta(instanceKey, { phone_number: stateObj.phone_number });
+        const accountName = (sock.user?.verifiedName || sock.user?.name || "").trim();
+        writeMeta(instanceKey, {
+          phone_number: stateObj.phone_number,
+          ...(accountName ? { account_name: accountName.slice(0, 120) } : {}),
+        });
         console.log(`[Bridge:${instanceKey}] Connected as ${stateObj.phone_number || "WhatsApp"}`);
         void drainOutbox(instanceKey);
         await notifyWebhook(instanceKey, {
@@ -275,6 +394,9 @@ async function startSession(instanceKey, { webhookUrl, label } = {}) {
         const statusCode = lastDisconnect?.error?.output?.statusCode;
         const loggedOut = statusCode === DisconnectReason.loggedOut;
 
+        recordIssue(instanceKey, loggedOut
+          ? "Logged out from WhatsApp. Scan a new QR code to reconnect."
+          : `WhatsApp connection closed${Number.isInteger(statusCode) ? ` (code ${statusCode})` : ""}. Retrying.`);
         if (loggedOut) {
           stateObj.status = "disconnected";
           stateObj.qr_code = null;
@@ -316,7 +438,10 @@ async function startSession(instanceKey, { webhookUrl, label } = {}) {
             console.warn(`[Bridge:${instanceKey}] WhatsApp sender lookup failed:`, error.name);
           }
         }
-        if (!senderPhone) continue;
+        if (!senderPhone) {
+          recordIssue(instanceKey, "Incoming message skipped because the sender number could not be resolved");
+          continue;
+        }
 
         const content = normalizeMessageContent(msg.message);
         const messageText = extractMessageText(content);
@@ -340,7 +465,52 @@ async function startSession(instanceKey, { webhookUrl, label } = {}) {
             notes,
           });
         } catch (error) {
+          recordIssue(instanceKey, "Could not save an incoming lead to the delivery queue");
           console.error(`[Bridge:${instanceKey}] Could not queue WhatsApp lead:`, error.code || error.name);
+        }
+      }
+      void drainOutbox(instanceKey);
+    });
+
+    // Strict read-only WhatsApp call signaling listener (logs offer/accept/reject/timeout/terminate)
+    sock.ev.on("call", async (calls) => {
+      if (!Array.isArray(calls)) return;
+
+      for (const call of calls) {
+        if (!call) continue;
+        const fromJid = String(call.from || "");
+        if (call.isGroup || fromJid.endsWith("@g.us")) continue;
+
+        const callerPhone = await resolveCallPhone(sock, call, instanceKey);
+        if (!callerPhone) {
+          if (call.status === "offer") {
+            recordIssue(instanceKey, "Incoming call skipped because the caller number could not be resolved");
+          }
+          continue;
+        }
+
+        const callId = String(call.id || crypto.randomUUID());
+        const callStatus = String(call.status || "offer").toLowerCase();
+        const occurredAt =
+          call.date instanceof Date && Number.isFinite(call.date.getTime())
+            ? call.date.toISOString()
+            : Number.isFinite(Date.parse(String(call.date || "")))
+              ? new Date(String(call.date)).toISOString()
+              : new Date().toISOString();
+
+        try {
+          queueMessage(instanceKey, `call:${callId}:${callStatus}`, {
+            event: "call.event",
+            call_id: callId,
+            caller_phone: callerPhone,
+            call_status: callStatus,
+            is_video: Boolean(call.isVideo),
+            is_group: Boolean(call.isGroup),
+            occurred_at: occurredAt,
+          });
+        } catch (error) {
+          recordIssue(instanceKey, "Could not save a WhatsApp call event to the delivery queue");
+          console.error(`[Bridge:${instanceKey}] Could not queue WhatsApp call:`, error?.code || error?.name);
         }
       }
       void drainOutbox(instanceKey);
@@ -348,6 +518,7 @@ async function startSession(instanceKey, { webhookUrl, label } = {}) {
   } catch (err) {
     stateObj.starting = false;
     stateObj.status = "error";
+    recordIssue(instanceKey, "Could not start the WhatsApp session");
     console.error(`[Bridge:${instanceKey}] Failed to start:`, err);
   }
 
@@ -377,17 +548,18 @@ async function disconnectSession(instanceKey) {
   await notifyWebhook(instanceKey, { event: "session.disconnected" });
 }
 
-function readJsonBody(req) {
+function readBody(req, parse = JSON.parse, maxSize = 64 * 1024) {
   return new Promise((resolve, reject) => {
     let raw = "";
     req.on("data", (chunk) => {
+      if (raw.length > maxSize) return;
       raw += chunk;
-      if (raw.length > 1024 * 64) reject(new Error("Payload too large"));
+      if (raw.length > maxSize) reject(new Error("Payload too large"));
     });
     req.on("end", () => {
       if (!raw) return resolve({});
       try {
-        resolve(JSON.parse(raw));
+        resolve(parse(raw));
       } catch {
         reject(new Error("Invalid JSON"));
       }
@@ -401,12 +573,171 @@ function sendJson(res, status, data) {
   res.end(JSON.stringify(data));
 }
 
+const escapeHtml = (value) => String(value ?? "—").replace(/[&<>"']/g, (char) =>
+  ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char]);
+const istTime = new Intl.DateTimeFormat("en-IN", {
+  dateStyle: "medium", timeStyle: "short", timeZone: "Asia/Kolkata",
+});
+const formatDate = (value) => value && Number.isFinite(Date.parse(value)) ? istTime.format(new Date(value)) : "—";
+const statusNames = { connected: "Connected", qr_ready: "Scan QR", disconnected: "Disconnected", error: "Attention" };
+
+function renderDashboard(res, { sessions = null, leads = [], page = "accounts", error = null, status = 200 } = {}) {
+  const connected = [...instances.values()].filter((session) => session.status === "connected").length;
+  const declaredKeys = new Set((sessions ?? []).map((session) => session.instance_key));
+  const localAccounts = sessions ? [...instances.keys()]
+    .filter((key) => !declaredKeys.has(key))
+    .map((key) => ({ instance_key: key, label: readMeta(key).label, bridgeOnly: true })) : [];
+  const accounts = [...(sessions ?? []), ...localAccounts].map((session) => {
+    const meta = readMeta(session.instance_key);
+    return {
+      ...session,
+      accountName: meta.account_name || session.label,
+      phone: instances.get(session.instance_key)?.phone_number || session.phone_number || meta.phone_number,
+    };
+  });
+  const accountsById = new Map(accounts.map((account) => [account.id, account]));
+  const accountsByKey = new Map(accounts.map((account) => [account.instance_key, account]));
+  const accountCell = (account) => `${escapeHtml(account.accountName || "WhatsApp account")}<small>${escapeHtml(account.phone || "Number pending")}</small>`;
+  const rows = accounts.map((session) => {
+    const live = instances.get(session.instance_key);
+    const status = live?.status ?? "disconnected";
+    return `<tr>
+      <th scope="row">${accountCell(session)}${session.label && session.label !== session.accountName ? `<small>${escapeHtml(session.label)}</small>` : ""}</th>
+      <td><span class="status ${status === "connected" ? "connected" : ""}">${escapeHtml(statusNames[status] || statusNames.disconnected)}</span></td>
+      <td>${escapeHtml(session.owner || "Unrecorded")}<small>${session.bridgeOnly ? "This session has no matching CRM account."
+        : `Added by ${escapeHtml(session.added_by || "unrecorded")}<br>Last requested by ${escapeHtml(session.last_requested_by || "unrecorded")}`}</small></td>
+      <td>${formatDate(session.created_at)}</td>
+      <td>${formatDate(session.last_connected_at)}</td>
+      <td>${formatDate(session.last_lead_at)}</td>
+      <td class="number">${session.bridgeOnly ? "—" : `${escapeHtml(session.today_leads)}<small>${escapeHtml(session.total_leads)} total</small>`}</td>
+    </tr>`;
+  }).join("");
+
+  const leadRows = leads.flatMap((lead) => {
+    const account = accountsById.get(lead.whatsapp_session_id);
+    if (!account) return [];
+    return [`<tr><th scope="row">${escapeHtml(lead.client_name || "Unnamed lead")}</th>
+      <td class="number">${escapeHtml(lead.client_mobile)}</td>
+      <td>${accountCell({ ...account, phone: lead.received_on || account.phone })}</td>
+      <td>${formatDate(lead.created_at)}</td></tr>`];
+  }).join("");
+  const issueEntries = sessions ? readIssues().filter((entry) => accountsByKey.has(entry.instanceKey)) : [];
+  for (const account of accounts) {
+    if (account.issue) {
+      issueEntries.push({ instanceKey: account.instance_key, message: account.issue, at: account.issue_at });
+    }
+  }
+  issueEntries.sort((a, b) => Date.parse(b.at) - Date.parse(a.at));
+  const issueRows = issueEntries.map((entry) => `<tr>
+    <td>${formatDate(entry.at)}</td><td>${accountCell(accountsByKey.get(entry.instanceKey))}</td>
+    <th scope="row">${escapeHtml(entry.message)}${entry.count > 1 ? `<small>${escapeHtml(entry.count)} occurrences</small>` : ""}</th></tr>`).join("");
+  const logTable = (label, columns, body) => `<div class="table" tabindex="0" role="region" aria-label="${label}">
+    <table><thead><tr>${columns.map((column) => `<th scope="col">${column}</th>`).join("")}</tr></thead>
+    <tbody>${body}</tbody></table></div>`;
+
+  res.writeHead(status, {
+    "Content-Type": "text/html; charset=utf-8",
+    "Cache-Control": "no-store",
+    "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'",
+    "Referrer-Policy": "no-referrer",
+    "X-Content-Type-Options": "nosniff",
+  });
+  res.end(`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>WhatsApp QR Bridge</title><style>
+    :root{color-scheme:light;--ink:#142c24;--muted:#455e53;--line:#cddbd2;--surface:#fff;--accent:#116044}
+    *{box-sizing:border-box}body{margin:0;background:#f1f5ef;color:var(--ink);font:16px/1.5 system-ui,sans-serif}
+    main{max-width:1160px;margin:auto;padding:clamp(24px,5vw,64px) 20px}
+    header{display:flex;flex-wrap:wrap;align-items:flex-start;justify-content:space-between;gap:12px 24px;border-bottom:1px solid var(--line);padding-bottom:20px}
+    h1,h2,p,dl{margin:0}h1{font-size:clamp(27px,4vw,40px);letter-spacing:-.035em}h2{font-size:19px}
+    p,small,dt{color:var(--muted)}small{display:block;margin-top:5px;font-size:13px}
+    .status{display:inline-block;padding:3px 9px;border:1px solid var(--line);border-radius:999px;font-size:13px;font-weight:650;white-space:nowrap}
+    .connected{background:#ddf2e4;color:#155439;border-color:#afd7bc}
+    dl{display:flex;gap:32px;margin:22px 0}dd{margin:2px 0 0;font-size:24px;font-weight:650;font-variant-numeric:tabular-nums}
+    section{margin-top:26px}.table{overflow:auto;border:1px solid var(--line);border-radius:12px;background:var(--surface);margin-top:12px}
+    table{width:100%;border-collapse:collapse;text-align:left;font-size:14px}th,td{padding:12px;vertical-align:top;border-bottom:1px solid var(--line)}
+    thead th{background:#e8efe9;color:var(--muted);font-size:13px}tbody th{min-width:145px}tbody tr:last-child>*{border-bottom:0}
+    .number{font-variant-numeric:tabular-nums;white-space:nowrap}.error{color:#8c2820;margin:12px 0}
+    nav{display:flex;flex-wrap:wrap;gap:10px 22px;margin-top:20px}
+    nav a{font-weight:650}nav a[aria-current=page]{color:var(--ink);text-decoration-thickness:3px}
+    .session-note{margin-top:12px;font-size:13px}
+    section>p{max-width:72ch}
+    a{color:var(--accent);text-underline-offset:3px}a:focus-visible,.table:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
+  </style><main>
+    <header><h1>WhatsApp QR Bridge</h1><span class="status connected">Server online</span></header>
+    <dl><div><dt>Connected numbers</dt><dd>${connected}</dd></div><div><dt>Bridge sessions</dt><dd>${instances.size}</dd></div></dl>
+    ${error ? `<p class="error" role="alert">${escapeHtml(error)}</p>` : ""}
+    ${sessions ? `<nav aria-label="Dashboard views">
+      <a href="/" ${page === "accounts" ? 'aria-current="page"' : ""}>Linked accounts</a>
+      <a href="/leads" ${page === "leads" ? 'aria-current="page"' : ""}>Lead log</a>
+      <a href="/issues" ${page === "issues" ? 'aria-current="page"' : ""}>Issue log</a>
+    </nav>` : ""}
+    ${page === "accounts" ? `<section aria-labelledby="linked"><h2 id="linked">Linked accounts</h2>
+      ${sessions ? (rows ? `<p>Dates and times are in IST.</p>
+        ${logTable("Linked WhatsApp accounts", ["Account", "Live status", "Owner and activity", "Added", "Last connected", "Last lead", "Leads today"], rows)}`
+      : "<p>No WhatsApp accounts have been linked in CRM.</p>")
+      : "<p>Open <strong>Sales → Leads → Connect WhatsApp → Bridge dashboard</strong> in CRM as an admin. For localhost, choose <strong>Bridge Setup → Open local dashboard</strong>. Admin access lasts 10 minutes in this browser.</p>"}
+    </section>` : ""}
+    ${sessions && page === "leads" ? `<section aria-labelledby="leads"><h2 id="leads">Lead log</h2>
+      ${leadRows ? `<p>Latest 100 leads saved through WhatsApp QR. Times are in IST.</p>
+        ${logTable("WhatsApp leads", ["Lead", "Sender number", "Received on", "Added at"], leadRows)}`
+      : "<p>No WhatsApp leads have been added yet.</p>"}
+    </section>` : ""}
+    ${sessions && page === "issues" ? `<section aria-labelledby="issues-title"><h2 id="issues-title">Issue log</h2>
+      ${issueRows ? `<p>Recent bridge issues and CRM session errors. Times are in IST.</p>
+        ${logTable("WhatsApp issues", ["Last seen", "Account", "Issue"], issueRows)}`
+      : "<p>No issues have been recorded for these accounts since logging was enabled.</p>"}
+    </section>` : ""}
+    ${sessions ? '<p class="session-note">Reopen Bridge dashboard from CRM to refresh saved lead counts and records.</p>' : ""}
+    </main></html>`);
+}
+
 const server = http.createServer(async (req, res) => {
-  if (req.url === "/" && req.method === "GET") {
-    return sendJson(res, 200, {
-      service: "WhatsApp QR Bridge",
-      message: "Manage WhatsApp connections in CRM → Sales → Leads → Connect WhatsApp.",
-    });
+  if (req.method === "GET" && ["/", "/dashboard", "/leads", "/issues"].includes(req.url)) {
+    const token = /(?:^|;\s*)wa_bridge_admin=([a-f0-9]{64})(?=;|$)/.exec(req.headers.cookie || "")?.[1];
+    const view = adminViews.get(token);
+    if (!view || view.expires <= Date.now()) {
+      adminViews.delete(token);
+      return renderDashboard(res, req.url === "/leads" || req.url === "/issues"
+        ? { status: 403, error: "Open Bridge dashboard from CRM to view this log." }
+        : {});
+    }
+    const page = req.url === "/leads" ? "leads" : req.url === "/issues" ? "issues" : "accounts";
+    return renderDashboard(res, { ...view, page });
+  }
+
+  if (req.url === "/dashboard" && req.method === "POST") {
+    try {
+      const form = await readBody(req, (raw) => new URLSearchParams(raw), 256 * 1024);
+      const snapshot = form.get("snapshot");
+      const signature = form.get("signature");
+      if (!snapshot || !signature) throw new Error("Missing dashboard authorization");
+      const expected = crypto.createHmac("sha256", BRIDGE_SECRET).update(snapshot).digest("base64url");
+      if (!constantTimeEqual(signature, expected)) throw new Error("Invalid dashboard authorization");
+
+      const data = JSON.parse(Buffer.from(snapshot, "base64url").toString("utf8"));
+      if (data.purpose !== "crm-whatsapp-dashboard-v1" || !Number.isFinite(data.expires) ||
+        data.expires < Date.now() || !Array.isArray(data.sessions)) {
+        throw new Error("Invalid or expired dashboard authorization");
+      }
+      for (const [token, view] of adminViews) {
+        if (view.expires <= Date.now()) adminViews.delete(token);
+      }
+      if (adminViews.size >= 100) adminViews.delete(adminViews.keys().next().value);
+      const token = crypto.randomBytes(32).toString("hex");
+      adminViews.set(token, {
+        sessions: data.sessions,
+        leads: Array.isArray(data.leads) ? data.leads : [],
+        expires: Date.now() + ADMIN_VIEW_LIFETIME_MS,
+      });
+      res.writeHead(303, {
+        Location: "/",
+        "Cache-Control": "no-store",
+        "Set-Cookie": `${DASHBOARD_COOKIE}=${token}; Path=/; Max-Age=600; HttpOnly; SameSite=Lax; Secure`,
+      });
+      return res.end();
+    } catch {
+      return renderDashboard(res, { status: 403, error: "This admin view could not be opened. Open Bridge dashboard again from CRM." });
+    }
   }
 
   if (req.url === "/health" && req.method === "GET") {
@@ -416,6 +747,36 @@ const server = http.createServer(async (req, res) => {
   const providedSecret = String(req.headers["x-whatsapp-bridge-secret"] || "").trim();
   if (!providedSecret || !constantTimeEqual(providedSecret, BRIDGE_SECRET)) {
     return sendJson(res, 401, { error: "Unauthorized" });
+  }
+
+  if (req.url === "/diagnostics" && req.method === "POST") {
+    try {
+      const { webhook_url, challenge } = await readBody(req);
+      const webhook = new URL(webhook_url);
+      if (webhook.protocol !== "https:" || webhook.username || webhook.password ||
+        webhook.pathname !== "/functions/v1/whatsapp-qr-webhook" ||
+        typeof challenge !== "string" || challenge.length > 80) {
+        return sendJson(res, 400, { error: "Invalid diagnostics request" });
+      }
+
+      const connectedSessions = [...instances.values()].filter((session) => session.status === "connected").length;
+      const result = await fetch(webhook, {
+        method: "POST",
+        redirect: "error",
+        signal: AbortSignal.timeout(7000),
+        headers: { "Content-Type": "application/json", "x-whatsapp-bridge-secret": BRIDGE_SECRET },
+        body: JSON.stringify({ event: "bridge.diagnostic", instance_key: "diagnostics", challenge }),
+      }).catch(() => null);
+      const data = await result?.json().catch(() => null);
+      return sendJson(res, 200, {
+        service: "whatsapp-qr-bridge",
+        connected_sessions: connectedSessions,
+        webhook_ok: result?.ok === true && data?.challenge === challenge,
+        webhook_status: result?.status ?? null,
+      });
+    } catch {
+      return sendJson(res, 400, { error: "Invalid diagnostics request" });
+    }
   }
 
   const match = String(req.url || "").match(/^\/sessions\/([^/]+)\/(connect|status|disconnect)$/);
@@ -431,7 +792,7 @@ const server = http.createServer(async (req, res) => {
 
   try {
     if (action === "connect" && req.method === "POST") {
-      const body = await readJsonBody(req);
+      const body = await readBody(req);
       const session = await startSession(instanceKey, {
         webhookUrl: body.webhook_url,
         label: body.label,

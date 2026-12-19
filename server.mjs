@@ -231,6 +231,21 @@ async function notifyWebhook(instanceKey, payload) {
         recordIssue(instanceKey, "CRM returned an unexpected lead response. Delivery will be retried.");
         return false;
       }
+      if (acknowledgement.result.created) {
+        const now = new Date().toISOString();
+        for (const view of adminViews.values()) {
+          const account = view.sessions.find((item) => item.instance_key === instanceKey);
+          if (!account || view.expires <= Date.now()) continue;
+          account.last_lead_at = now;
+          account.total_leads = Number(account.total_leads) + 1;
+          if (istDay.format(new Date(payload.message_sent_at || now)) === istDay.format(new Date(now))) {
+            account.today_leads = Number(account.today_leads) + 1;
+          }
+          view.leads.unshift({ whatsapp_session_id: account.id, client_name: payload.sender_name,
+            client_mobile: payload.sender_phone, created_at: now, received_on: account.phone_number });
+          view.leads.length = Math.min(100, view.leads.length);
+        }
+      }
       if (acknowledgement.result.reason === "invalid_phone") {
         recordIssue(instanceKey, "CRM skipped a message because the sender number was invalid.");
       }
@@ -262,7 +277,7 @@ async function notifyWebhook(instanceKey, payload) {
 
 // Keep messages on disk until Supabase acknowledges them so a restart or webhook
 // outage cannot discard messages already received by the bridge.
-const drainingOutboxes = new Set();
+const drainingOutboxes = new Map();
 const analyzingInstances = new Set();
 
 // Send only the recipient number to check scope before transmitting an outgoing body.
@@ -303,9 +318,17 @@ function queueMessage(instanceKey, messageId, payload) {
   fs.renameSync(`${file}.tmp`, file);
 }
 
-async function drainOutbox(instanceKey) {
-  if (drainingOutboxes.has(instanceKey)) return;
-  drainingOutboxes.add(instanceKey);
+function drainOutbox(instanceKey) {
+  // Serialize deliveries. A reply arriving during a drain must wait for its lead to exist.
+  const previous = drainingOutboxes.get(instanceKey) || Promise.resolve();
+  const pending = previous.then(() => deliverQueuedEvents(instanceKey)).finally(() => {
+    if (drainingOutboxes.get(instanceKey) === pending) drainingOutboxes.delete(instanceKey);
+  });
+  drainingOutboxes.set(instanceKey, pending);
+  return pending;
+}
+
+async function deliverQueuedEvents(instanceKey) {
   const dir = path.join(sessionFolder(instanceKey), "outbox");
 
   try {
@@ -327,8 +350,6 @@ async function drainOutbox(instanceKey) {
   } catch (error) {
     recordIssue(instanceKey, "Could not read or clear the lead queue");
     console.warn(`[Bridge:${instanceKey}] Could not drain lead outbox:`, error.code || error.name);
-  } finally {
-    drainingOutboxes.delete(instanceKey);
   }
 }
 
@@ -383,6 +404,7 @@ async function startSession(instanceKey, { webhookUrl, label } = {}) {
     const { state, saveCreds } = await useMultiFileAuthState(authDir);
     const { version } = await fetchLatestBaileysVersion();
 
+    if (instances.get(instanceKey) !== stateObj) return stateObj;
     const sock = makeWASocket({
       version,
       auth: state,
@@ -397,11 +419,13 @@ async function startSession(instanceKey, { webhookUrl, label } = {}) {
     sock.ev.on("creds.update", saveCreds);
 
     sock.ev.on("connection.update", async (update) => {
+      if (stateObj.sock !== sock || instances.get(instanceKey) !== stateObj) return;
       const { connection, lastDisconnect, qr } = update;
 
       if (qr) {
         try {
           const qrDataUrl = await QRCode.toDataURL(qr, { width: 280, margin: 2 });
+          if (stateObj.sock !== sock || stateObj.status === "connected") return;
           stateObj.status = "qr_ready";
           stateObj.qr_code = qrDataUrl;
           await notifyWebhook(instanceKey, { event: "session.qr", qr_code: qrDataUrl });
@@ -590,6 +614,7 @@ async function startSession(instanceKey, { webhookUrl, label } = {}) {
 
 async function disconnectSession(instanceKey) {
   const existing = instances.get(instanceKey);
+  instances.delete(instanceKey);
   if (existing?.reconnectTimer) {
     clearTimeout(existing.reconnectTimer);
     existing.reconnectTimer = null;
@@ -606,7 +631,6 @@ async function disconnectSession(instanceKey) {
     }
     existing.sock = null;
   }
-  instances.delete(instanceKey);
   fs.rmSync(sessionFolder(instanceKey), { recursive: true, force: true });
   await notifyWebhook(instanceKey, { event: "session.disconnected" });
 }
@@ -638,6 +662,7 @@ function sendJson(res, status, data) {
 
 const escapeHtml = (value) => String(value ?? "—").replace(/[&<>"']/g, (char) =>
   ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char]);
+const istDay = new Intl.DateTimeFormat("en-IN", { timeZone: "Asia/Kolkata" });
 const istTime = new Intl.DateTimeFormat("en-IN", {
   dateStyle: "medium", timeStyle: "short", timeZone: "Asia/Kolkata",
 });
@@ -706,6 +731,7 @@ function renderDashboard(res, { sessions = null, leads = [], page = "accounts", 
     "X-Content-Type-Options": "nosniff",
   });
   res.end(`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  ${sessions ? '<meta http-equiv="refresh" content="30">' : ""}
   <title>WhatsApp QR Bridge</title><style>
     :root{color-scheme:light;--ink:#142c24;--muted:#455e53;--line:#cddbd2;--surface:#fff;--accent:#116044}
     *{box-sizing:border-box}body{margin:0;background:#f1f5ef;color:var(--ink);font:16px/1.5 system-ui,sans-serif}
@@ -750,7 +776,7 @@ function renderDashboard(res, { sessions = null, leads = [], page = "accounts", 
         ${logTable("WhatsApp issues", ["Last seen", "Account", "Issue"], issueRows)}`
       : "<p>No issues have been recorded for these accounts since logging was enabled.</p>"}
     </section>` : ""}
-    ${sessions ? '<p class="session-note">Reopen Bridge dashboard from CRM to refresh saved lead counts and records.</p>' : ""}
+    ${sessions ? '<p class="session-note">Live status and new message leads refresh every 30 seconds. Reopen from CRM for other record changes.</p>' : ""}
     </main></html>`);
 }
 

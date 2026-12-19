@@ -12,6 +12,7 @@ import makeWASocket, {
 } from "@whiskeysockets/baileys";
 import pino from "pino";
 import QRCode from "qrcode";
+import { conversationMessage } from "./conversation.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -37,6 +38,7 @@ const PORT = Number(process.env.PORT || 4020);
 const BRIDGE_SECRET = (process.env.WHATSAPP_QR_BRIDGE_SECRET || "").trim();
 const DEFAULT_WEBHOOK_URL = (process.env.SUPABASE_WEBHOOK_URL || "").trim();
 const SESSIONS_DIR = path.resolve(process.env.SESSIONS_DIR || "./sessions");
+const AI_ENABLED = process.env.WHATSAPP_AI_ENABLED === "true";
 
 if (!BRIDGE_SECRET) {
   console.error("[Bridge] WHATSAPP_QR_BRIDGE_SECRET env var is required.");
@@ -216,7 +218,7 @@ async function notifyWebhook(instanceKey, payload) {
         "x-whatsapp-bridge-secret": BRIDGE_SECRET,
       },
       body: JSON.stringify({ instance_key: instanceKey, ...payload }),
-      signal: AbortSignal.timeout(15000),
+      signal: AbortSignal.timeout(payload.event === "conversation.analyze" ? 45000 : 15000),
     });
     if (!res.ok) {
       recordIssue(instanceKey, `CRM webhook returned HTTP ${res.status} (${payload.event})`);
@@ -246,6 +248,10 @@ async function notifyWebhook(instanceKey, payload) {
         recordIssue(instanceKey, "CRM skipped a call event because the caller number was invalid.");
       }
     }
+    if (payload.event === "conversation.message") {
+      const acknowledgement = await res.json().catch(() => null);
+      if (acknowledgement?.event !== payload.event || !acknowledgement.result) return false;
+    }
     return true;
   } catch (err) {
     recordIssue(instanceKey, `CRM webhook unreachable (${payload.event})`);
@@ -257,6 +263,36 @@ async function notifyWebhook(instanceKey, payload) {
 // Keep messages on disk until Supabase acknowledges them so a restart or webhook
 // outage cannot discard messages already received by the bridge.
 const drainingOutboxes = new Set();
+const analyzingInstances = new Set();
+
+// Send only the recipient number to check scope before transmitting an outgoing body.
+async function isCrmLead(instanceKey, phone) {
+  try {
+    const response = await fetch(readMeta(instanceKey).webhook_url || DEFAULT_WEBHOOK_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-whatsapp-bridge-secret": BRIDGE_SECRET },
+      body: JSON.stringify({ event: "conversation.check", instance_key: instanceKey, phone }),
+      signal: AbortSignal.timeout(7000),
+    });
+    if (!response.ok) throw new Error("Contact check failed");
+    const result = await response.json();
+    if (typeof result.allowed !== "boolean") throw new Error("Invalid contact check");
+    return result.allowed;
+  } catch {
+    recordIssue(instanceKey, "Could not verify CRM lead scope; outgoing message was not captured for AI");
+    return false;
+  }
+}
+
+async function analyzePendingConversation(instanceKey) {
+  if (!AI_ENABLED || analyzingInstances.has(instanceKey)) return;
+  analyzingInstances.add(instanceKey);
+  try {
+    await notifyWebhook(instanceKey, { event: "conversation.analyze" });
+  } finally {
+    analyzingInstances.delete(instanceKey);
+  }
+}
 
 function queueMessage(instanceKey, messageId, payload) {
   const dir = path.join(sessionFolder(instanceKey), "outbox");
@@ -297,10 +333,16 @@ async function drainOutbox(instanceKey) {
 }
 
 setInterval(() => {
-  for (const instanceKey of instances.keys()) void drainOutbox(instanceKey);
+  for (const instanceKey of instances.keys()) {
+    void drainOutbox(instanceKey);
+    void analyzePendingConversation(instanceKey);
+  }
 }, 30000).unref();
 
 async function startSession(instanceKey, { webhookUrl, label } = {}) {
+  if (AI_ENABLED && !readMeta(instanceKey).conversation_started_at) {
+    writeMeta(instanceKey, { conversation_started_at: new Date().toISOString() });
+  }
   const existing = instances.get(instanceKey);
   if (existing?.starting) {
     return existing;
@@ -425,11 +467,14 @@ async function startSession(instanceKey, { webhookUrl, label } = {}) {
       if (!["notify", "append"].includes(type) || !Array.isArray(messages)) return;
 
       for (const msg of messages) {
-        if (!msg?.key || msg.key.fromMe || !isRealMessage(msg)) continue;
+        if (!msg?.key || (!AI_ENABLED && msg.key.fromMe) || !isRealMessage(msg)) continue;
         const remoteJid = String(msg.key.remoteJid || "");
         if (!/@(?:s\.whatsapp\.net|lid|c\.us)$/.test(remoteJid)) continue;
 
-        let senderPhone = extractSenderPhone(msg);
+        // For a sent message senderPn may identify the salesperson, not the recipient.
+        let senderPhone = msg.key.fromMe
+          ? extractSenderPhone({ key: { remoteJid, remoteJidAlt: msg.key.remoteJidAlt } })
+          : extractSenderPhone(msg);
         if (!senderPhone && remoteJid.endsWith("@lid")) {
           try {
             const phoneJid = await sock.signalRepository.lidMapping.getPNForLID(remoteJid);
@@ -444,6 +489,23 @@ async function startSession(instanceKey, { webhookUrl, label } = {}) {
         }
 
         const content = normalizeMessageContent(msg.message);
+        const conversation = AI_ENABLED
+          ? conversationMessage(msg, content, readMeta(instanceKey).conversation_started_at)
+          : null;
+        if (msg.key.fromMe) {
+          if (!conversation) continue;
+          // A preceding inbound event may be creating this lead in the same batch.
+          await drainOutbox(instanceKey);
+          if (!(await isCrmLead(instanceKey, senderPhone))) continue;
+          try {
+            queueMessage(instanceKey, `conversation:outbound:${remoteJid}:${msg.key.id}`, {
+              event: "conversation.message", phone: senderPhone, conversation,
+            });
+          } catch {
+            recordIssue(instanceKey, "Could not queue a salesperson reply for AI analysis");
+          }
+          continue;
+        }
         const messageText = extractMessageText(content);
         const adReply = content?.extendedTextMessage?.contextInfo?.externalAdReply;
         const isAdReferral = Boolean(adReply?.sourceUrl || adReply?.sourceId || adReply?.title);
@@ -463,6 +525,7 @@ async function startSession(instanceKey, { webhookUrl, label } = {}) {
             message_text: messageText,
             is_ad_referral: isAdReferral,
             notes,
+            ...(conversation ? { conversation } : {}),
           });
         } catch (error) {
           recordIssue(instanceKey, "Could not save an incoming lead to the delivery queue");
